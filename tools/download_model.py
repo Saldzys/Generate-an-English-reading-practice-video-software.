@@ -18,6 +18,9 @@ MIRRORS = [
 ]
 FILES = ["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"]
 
+PIPER_BASE = "https://hf-mirror.com/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/"
+PIPER_FILES = ["en_US-amy-medium.onnx", "en_US-amy-medium.onnx.json"]
+
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -66,6 +69,20 @@ def main():
                 break
             if mi == len(MIRRORS) - 1:
                 ok = False
+    # 离线语音（Piper）音色
+    pdir = os.path.join(HERE, "models", "piper")
+    os.makedirs(pdir, exist_ok=True)
+    print("下载离线语音（Piper，约 60MB）…")
+    for name in PIPER_FILES:
+        dest = os.path.join(pdir, name)
+        if os.path.exists(dest) and os.path.getsize(dest) > 1000:
+            continue
+        ok2 = False
+        for mirror in MIRRORS:
+            if fetch(PIPER_BASE.replace("hf-mirror.com", "hf-mirror.com") + name, dest):
+                ok2 = True
+                break
+        ok = ok and ok2
     print("完成" if ok else "有文件没下完，可以再运行一次（会断点续传）")
     return 0 if ok else 1
 
