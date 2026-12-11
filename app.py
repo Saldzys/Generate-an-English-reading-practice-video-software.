@@ -11,9 +11,12 @@ import threading
 import time
 import traceback
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "libs"))
-sys.path.insert(0, HERE)
+if getattr(sys, "frozen", False):          # 打包成 exe 后，根目录是 exe 所在目录
+    HERE = os.path.dirname(sys.executable)
+else:
+    HERE = os.path.dirname(os.path.abspath(__file__))
+    sys.path.insert(0, os.path.join(HERE, "libs"))
+    sys.path.insert(0, HERE)
 
 _TMP = os.path.join(HERE, "cache", "tmp")
 try:
@@ -405,7 +408,31 @@ def main():
     root.mainloop()
 
 
+def _selftest():
+    """打包后自检：生成一小段视频，再把它识别一遍，结果写进 selftest.log。"""
+    import asyncio
+    log = []
+    out = os.path.join(core.OUT_DIR, "_selftest.mp4")
+    try:
+        info = asyncio.run(core.generate("Good morning, class.", out, mode="sentence",
+                                         title="selftest", cue=False, translate=False))
+        log.append("video ok  %s  %.1fs" % (os.path.basename(info["path"]), info["seconds"]))
+    except Exception as e:  # noqa: BLE001
+        log.append("video FAIL  %r" % (e,))
+    try:
+        core.get_model()
+        sentences, lang = core.transcribe_audio(out)
+        log.append("asr ok  %d sentences  lang=%s" % (len(sentences), lang))
+    except Exception as e:  # noqa: BLE001
+        log.append("asr FAIL  %r" % (e,))
+    with open(os.path.join(HERE, "selftest.log"), "w", encoding="utf-8") as f:
+        f.write("\n".join(log) + "\n")
+    return 0
+
+
 if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        sys.exit(_selftest())
     try:
         main()
     except Exception:  # noqa: BLE001
