@@ -1,0 +1,11 @@
+libs/
+models/
+cache/
+生成的视频/
+__pycache__/
+*.pyc
+*.mp4
+*.mp3
+error.log
+python_path.txt
+.DS_Store
