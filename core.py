@@ -25,7 +25,10 @@ RATE = 24000
 FPS = 10
 W, H = 1280, 720
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, "frozen", False):
+    HERE = os.path.dirname(sys.executable)
+else:
+    HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE_ROOT = os.path.join(HERE, "cache")          # 所有缓存
 CACHE_DIR = os.path.join(CACHE_ROOT, "tts")       # 语音缓存
 OUT_DIR = os.path.join(HERE, "生成的视频")         # 所有成品
