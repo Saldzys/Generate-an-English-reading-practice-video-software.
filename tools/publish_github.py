@@ -13,6 +13,7 @@
 令牌只在你本机使用，脚本不会把它写到任何文件里。
 """
 import base64
+import hashlib
 import getpass
 import json
 import os
@@ -55,6 +56,11 @@ def call(method, path, token, payload=None, raw=False):
         except Exception:  # noqa: BLE001
             msg = body
         return (e.code, {"message": msg})
+
+
+def git_blob_sha(data):
+    """Git 的对象哈希：blob <长度>\0<内容>，和 GitHub 返回的 sha 可直接比较。"""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
 def collect_files():
@@ -124,13 +130,19 @@ def main():
     print("准备上传 %d 个文件…" % len(files))
 
     ok = 0
+    skipped = 0
     for n, (rel, full) in enumerate(files, 1):
         with open(full, "rb") as f:
-            content = base64.b64encode(f.read()).decode("ascii")
+            raw = f.read()
+        content = base64.b64encode(raw).decode("ascii")
         path = "/repos/%s/contents/%s" % (full_name, urllib.parse.quote(rel))
         status, res = call("GET", path + "?ref=" + branch, token)
         payload = {"message": "add " + rel, "content": content, "branch": branch}
         if status == 200:
+            if res.get("sha") == git_blob_sha(raw):
+                skipped += 1
+                print("  · %s（没变化，跳过）" % rel)
+                continue
             payload["sha"] = res["sha"]
             payload["message"] = "update " + rel
         for attempt in range(3):
@@ -143,7 +155,7 @@ def main():
             print("  ✓ %s" % rel)
         else:
             print("  ✗ %s  (%s)" % (rel, res.get("message")))
-    print("上传完成：%d / %d" % (ok, len(files)))
+    print("上传完成：%d 个更新，%d 个没变化" % (ok, skipped))
 
     call("PUT", "/repos/%s/topics" % full_name, token, {"names": TOPICS})
 
