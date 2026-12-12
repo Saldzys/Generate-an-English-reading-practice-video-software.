@@ -22,21 +22,27 @@
 
 | 版本 | 适合谁 | 怎么用 |
 | --- | --- | --- |
-| **免安装版**（推荐） | 不想折腾电脑的老师 | 到 [Releases](../../releases) 下载 `ShadowingVideo-v1.4-win64.zip`（约 420MB），解压后双击 `跟读视频生成器.exe`，**不需要装 Python** |
-| **免安装版 + CUDA** | 有 NVIDIA 显卡、常用「导入录音」的老师 | `ShadowingVideo-v1.4-cuda-win64.zip`（约 1.57GB），解压即用，识别直接走显卡，**不用自己装 CUDA** |
+| **免安装版**（推荐） | 不想折腾电脑的老师 | 到 [Releases](../../releases) 下载 `ShadowingVideo-v1.4.2-win64.zip`（约 420MB），解压后双击 `跟读视频生成器.exe`，**不需要装 Python** |
+| **免安装版 + CUDA** | 有 NVIDIA 显卡、常用「导入录音」的老师 | `ShadowingVideo-v1.4.2-cuda-win64.zip`（约 1.57GB），解压即用，识别直接走显卡，**不用自己装 CUDA** |
 | 源码版 | 想改代码、二次开发 | 见下面的「源码运行」 |
 
 免安装版内置了 Python 运行环境、绘图库、视频编码器和语音识别模型，拷到别的 Windows 电脑上也能直接用。
 
 ## 版本历史
 
-| 版本 | 主要变化 | 说明 |
+每一版的完整改动见 [CHANGELOG.md](CHANGELOG.md)。
+
+
+| 版本 | 主要变化 | 下载 |
 | --- | --- | --- |
-| **v1.4**（最新） | 全新界面：Win11 风格主题、深/浅色切换、三段式分栏、强调色主按钮 | [下载](../../releases/tag/v1.4) |
-| v1.3 | 1080p / 25 帧；H.264 High + faststart；AAC 44.1k 立体声 | [下载](../../releases/tag/v1.3) |
-| v1.2 | 离线改用 Piper 神经语音；新增「离线音色」下拉框（美音女声 / 男声）；离线自动关中文 | [下载](../../releases/tag/v1.2) |
-| v1.1 | 新增离线模式（Windows 系统语音）；启动自动探测网络，连不上自动切离线 | [下载](../../releases/tag/v1.1) |
-| v1.0 | 首个版本：三种输入、在线配音、自动切句、跟读三态画面 | [下载](../../releases/tag/v1.0) |
+| **v1.4.2**（最新） | 语速滑块（−30%~+30%）；修复点「开始生成」无反应；点击立即反馈 | [Releases](../../releases/tag/v1.4.2) |
+| **v1.4.2 带 CUDA** | 同上，额外内置 CUDA 运行库，识别走显卡，解压即用 | [Releases](../../releases/tag/v1.4.2-cuda) |
+| v1.4.1 | 修复「开始生成」静默失败（v1.4 的已知问题） | — |
+| v1.4 | 全新界面：Win11 风格主题、深/浅色切换、三段式分栏 | [Releases](../../releases/tag/v1.4) |
+| v1.3 | 1080p / 25 帧；H.264 High + faststart；AAC 44.1k 立体声 | [Releases](../../releases/tag/v1.3) |
+| v1.2 | 离线改用 Piper 神经语音；新增离线音色下拉框 | [Releases](../../releases/tag/v1.2) |
+| v1.1 | 新增离线模式；启动自动探测网络 | [Releases](../../releases/tag/v1.1) |
+| v1.0 | 首个版本：三种输入、在线配音、自动切句、跟读三态画面 | [Releases](../../releases/tag/v1.0) |
 
 ## 功能
 
