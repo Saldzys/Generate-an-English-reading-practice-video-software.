@@ -84,7 +84,7 @@ class App:
         body = ttk.Frame(root, padding=(18, 6, 18, 6))
         body.pack(fill="both", expand=True)
 
-        self.text = tk.Text(body, height=12, wrap="word", font=("Consolas", 11), undo=True,
+        self.text = tk.Text(body, height=11, wrap="word", font=("Consolas", 11), undo=True,
                             relief="solid", bd=1, bg="white")
         self.text.pack(fill="both", expand=True)
         self.text.insert("1.0", PLACEHOLDER)
@@ -144,7 +144,22 @@ class App:
         ttk.Checkbutton(row2, text="报序号", variable=self.cue_var).pack(side="left", padx=(0, 10))
         self.translate_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(row2, text="自动翻中文", variable=self.translate_var).pack(side="left", padx=(0, 10))
-        ttk.Checkbutton(row2, text="只出音频", variable=self.audio_var).pack(side="left")
+
+        row3 = ttk.Frame(opts)
+        row3.pack(fill="x", pady=(8, 2))
+        self.offline_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row3, text="离线模式（不联网）", variable=self.offline_var,
+                        command=self._on_offline).pack(side="left")
+        ttk.Label(row3, text="离线音色").pack(side="left", padx=(12, 4))
+        self._piper_paths = core.list_piper_voices()
+        self.offline_voice_var = tk.StringVar(
+            value=(core.piper_label(self._piper_paths[0]) if self._piper_paths else "未安装"))
+        self.voice_combo2 = ttk.Combobox(
+            row3, textvariable=self.offline_voice_var,
+            values=[core.piper_label(p) for p in self._piper_paths],
+            state="disabled", width=26)
+        self.voice_combo2.pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(row3, text="只出音频", variable=self.audio_var).pack(side="left")
 
         foot = ttk.Frame(root, padding=(18, 4, 18, 10))
         foot.pack(fill="x")
@@ -164,7 +179,28 @@ class App:
                                 style="Hint.TLabel")
         self.status.pack(fill="x", padx=18, pady=(0, 10))
 
+        # 启动时探测一次网络：连不上就自动进离线模式
+        try:
+            if not core.net_ok(timeout=1.5):
+                self.offline_var.set(True)
+                self._on_offline()
+        except Exception:
+            pass
+
         root.after(200, self._poll)
+
+    def _on_offline(self):
+        off = bool(self.offline_var.get())
+        try:
+            self.voice_combo2.configure(state=("readonly" if off else "disabled"))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.translate_var.set(not off)
+            self.status.configure(text=("离线模式：用内置 Piper 语音，没有中文翻译。" if off
+                                        else "联网模式：微软自然音色 + 中文翻译。"))
+        except Exception:
+            pass
 
     # ---------------------------------------------------------------- 交互
     def _clear_placeholder(self, _evt=None):
@@ -284,6 +320,8 @@ class App:
             cue=self.cue_var.get(),
             audio_only=self.audio_var.get(),
             title=title,
+            offline=self.offline_var.get(),
+            piper_model=self._selected_piper(),
         )
 
         sentences = None
@@ -333,6 +371,16 @@ class App:
 
         self.worker = threading.Thread(target=run, daemon=True)
         self.worker.start()
+
+    def _selected_piper(self):
+        paths = getattr(self, "_piper_paths", None) or []
+        if not paths:
+            return None
+        want = self.offline_voice_var.get()
+        for p in paths:
+            if core.piper_label(p) == want:
+                return p
+        return paths[0]
 
     def _progress(self, done, total):
         self.q.put(("progress", (done, total)))
@@ -422,9 +470,18 @@ def _selftest():
     try:
         core.get_model()
         sentences, lang = core.transcribe_audio(out)
-        log.append("asr ok  %d sentences  lang=%s" % (len(sentences), lang))
+        log.append("asr ok  %d sentences  lang=%s  device=%s" % (len(sentences), lang, core.MODEL_INFO))
     except Exception as e:  # noqa: BLE001
         log.append("asr FAIL  %r" % (e,))
+    try:
+        info2 = asyncio.run(core.generate("Good morning.", os.path.join(core.OUT_DIR, "_selftest_offline.mp4"),
+                                          mode="sentence", title="offline", cue=False,
+                                          translate=False, offline=True))
+        log.append("offline ok  %.1fs" % info2["seconds"])
+    except Exception as e:  # noqa: BLE001
+        log.append("offline FAIL  %r" % (e,))
+    finally:
+        core.set_offline(False)
     with open(os.path.join(HERE, "selftest.log"), "w", encoding="utf-8") as f:
         f.write("\n".join(log) + "\n")
     return 0
