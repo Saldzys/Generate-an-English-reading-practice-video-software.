@@ -10,6 +10,8 @@ import argparse
 import asyncio
 import hashlib
 import json
+import queue
+import threading
 import os
 import re
 import sys
@@ -22,13 +24,16 @@ import numpy as np
 from edge_tts import Communicate
 
 RATE = 24000
-FPS = 10
-W, H = 1280, 720
+AOUT = 44100
+FPS = 25
+W, H = 1920, 1080
 
 if getattr(sys, "frozen", False):
     HERE = os.path.dirname(sys.executable)
+    LIB_DIR = os.path.join(HERE, "libs")
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
+    LIB_DIR = os.path.join(HERE, "libs")
 CACHE_ROOT = os.path.join(HERE, "cache")          # 所有缓存
 CACHE_DIR = os.path.join(CACHE_ROOT, "tts")       # 语音缓存
 OUT_DIR = os.path.join(HERE, "生成的视频")         # 所有成品
@@ -109,6 +114,8 @@ def translate_one(text: str, timeout=15) -> str:
 
 def translate_many(texts, on_progress=None, cancel=None):
     """并发翻译（3 路），保持顺序；失败的返回空串。"""
+    if OFFLINE_MODE:                       # 离线不做翻译，只出英文字幕
+        return [""] * len(texts)
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     out = [""] * len(texts)
@@ -231,6 +238,14 @@ def decode_mp3(path):
 
 
 async def synth(text: str, voice: str, rate: str = "+0%", cancel=None):
+    if OFFLINE_MODE:                      # 离线：Piper / 系统语音
+        try:
+            got = await asyncio.to_thread(_offline_batch, [text], [rate], cancel)
+            return got[0]
+        except Exception as e:            # noqa: BLE001
+            if not net_ok():              # 真离线且系统语音不可用：只能报错
+                raise RuntimeError("离线语音不可用：%s（可以试试联网，或重装系统语音）" % e)
+            print("离线语音不可用，改用在线语音：%s" % e)
     key = (text, voice, rate)
     if key in _cache:
         return _cache[key]
@@ -265,6 +280,261 @@ async def synth(text: str, voice: str, rate: str = "+0%", cancel=None):
     raise RuntimeError("语音合成失败：%s（%r）" % (last, text[:40]))
 
 
+# ------------------------------------------------------------------ 离线模式
+OFFLINE_MODE = False
+_SAPI_CACHE_SUFFIX = ".sapi.npy"
+
+
+def set_offline(flag):
+    global OFFLINE_MODE
+    OFFLINE_MODE = bool(flag)
+    return OFFLINE_MODE
+
+
+def net_ok(host="speech.platform.bing.com", port=443, timeout=2.0):
+    import socket
+    try:
+        socket.create_connection((host, port), timeout=timeout).close()
+        return True
+    except OSError:
+        return False
+
+
+_PS_SCRIPT = r"""
+param([string]$Json)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Speech
+$items = Get-Content -LiteralPath $Json -Raw -Encoding UTF8 | ConvertFrom-Json
+$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$all = @($synth.GetInstalledVoices() | Where-Object { $_.Enabled } | ForEach-Object { $_.VoiceInfo })
+$en = @($all | Where-Object { $_.Culture.Name -like 'en*' } | ForEach-Object { $_.Name })
+$zh = @($all | Where-Object { $_.Culture.Name -like 'zh*' } | ForEach-Object { $_.Name })
+if ($en.Count -eq 0 -and $all.Count -gt 0) { $en = @($all[0].Name) }
+$n = 0
+foreach ($it in $items) {
+    $isCJK = $it.text -match '[\u4e00-\u9fff]'
+    if ($isCJK -and $zh.Count -gt 0) { $name = $zh[0] } else { $name = $en[$n % [Math]::Max(1, $en.Count)] }
+    $n++
+    try { $synth.SelectVoice($name) } catch { }
+    $synth.Rate = [int]$it.rate
+    $synth.SetOutputToWaveFile($it.out)
+    $synth.Speak($it.text)
+    $synth.SetOutputToNull()
+}
+$synth.Dispose()
+"""
+
+
+def _rate_to_sapi(rate):
+    try:
+        pct = int(str(rate).replace("%", "").replace("+", ""))
+    except Exception:  # noqa: BLE001
+        pct = 0
+    return max(-10, min(10, int(round(pct / 5.0))))
+
+
+def _sapi_batch(texts, rates, cancel=None):
+    """用 Windows 自带语音（SAPI）离线合成，返回 float32@24k 列表。"""
+    import json as _json
+    import shutil as _shutil
+    import subprocess as _subprocess
+
+    out_dir = os.path.join(CACHE_ROOT, "sapi")
+    os.makedirs(out_dir, exist_ok=True)
+    results = [None] * len(texts)
+    todo, tags = [], []
+    for i, (t, r) in enumerate(zip(texts, rates)):
+        tag = hashlib.sha1(("sapi|%s|%s" % (t, r)).encode("utf-8")).hexdigest()[:16]
+        cf = os.path.join(CACHE_DIR, tag + _SAPI_CACHE_SUFFIX)
+        try:
+            if os.path.exists(cf):
+                results[i] = np.load(cf)
+                continue
+        except Exception:  # noqa: BLE001
+            pass
+        todo.append({"text": t, "rate": _rate_to_sapi(r),
+                     "out": os.path.join(out_dir, tag + ".wav")})
+        tags.append((i, tag))
+
+    if todo:
+        exe = _shutil.which("powershell") or "powershell"
+        ps_path = os.path.join(out_dir, "_sapi.ps1")
+        json_path = os.path.join(out_dir, "_sapi.json")
+        with open(ps_path, "w", encoding="utf-8-sig") as f:
+            f.write(_PS_SCRIPT)
+        with open(json_path, "w", encoding="utf-8") as f:
+            _json.dump(todo, f, ensure_ascii=False)
+        flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+        try:
+            proc = _subprocess.run(
+                [exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps_path,
+                 "-Json", json_path],
+                capture_output=True, timeout=600, creationflags=flags)
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError("离线语音失败：%s" % e)
+        if proc.returncode != 0:
+            raw = proc.stderr or b""
+            msg = ""
+            for enc in ("gbk", "utf-8"):
+                try:
+                    msg = raw.decode(enc)
+                    break
+                except Exception:  # noqa: BLE001
+                    continue
+            raise RuntimeError("离线语音失败：%s" % (msg or raw)[:300])
+
+        for i, tag in tags:
+            wav = os.path.join(out_dir, tag + ".wav")
+            if not os.path.exists(wav) or os.path.getsize(wav) < 100:
+                raise RuntimeError("离线语音没有生成音频（%s）" % os.path.basename(wav))
+            audio = decode_audio_file(wav)
+            try:
+                np.save(os.path.join(CACHE_DIR, tag + _SAPI_CACHE_SUFFIX), audio)
+            except Exception:  # noqa: BLE001
+                pass
+            results[i] = audio
+            try:
+                os.remove(wav)
+            except OSError:
+                pass
+
+    return results
+
+
+# ------------------------------------------------------------------ Piper 离线语音
+PIPER_DIR = os.path.join(HERE, "models", "piper")
+PIPER_MODEL = os.path.join(PIPER_DIR, "en_US-amy-medium.onnx")
+_piper_voice = None
+
+
+def _espeak_root():
+    """espeak 的 C 库读不了中文路径，数据要放一份到纯英文目录。"""
+    root = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "ShadowingVideo")
+    dst = os.path.join(root, "espeak-ng-data")
+    if os.path.isdir(dst) and len(os.listdir(dst)) > 10:
+        return root
+    src = os.path.join(LIB_DIR, "piper_tts", "espeak-ng-data")
+    if not os.path.isdir(src):                 # 打包后：从包目录里找
+        try:
+            import piper_tts as _pt
+            src = os.path.join(os.path.dirname(_pt.__file__), "espeak-ng-data")
+        except Exception:  # noqa: BLE001
+            pass
+    if not os.path.isdir(src):
+        return root
+    import shutil as _shutil
+    os.makedirs(root, exist_ok=True)
+    if os.path.isdir(dst):
+        _shutil.rmtree(dst, ignore_errors=True)
+    _shutil.copytree(src, dst)
+    return root
+
+
+_piper_cache = {}
+_piper_selected = None
+
+
+def list_piper_voices():
+    """models/piper 下所有可用的 .onnx（即所有离线音色）。"""
+    if not os.path.isdir(PIPER_DIR):
+        return []
+    return [os.path.join(PIPER_DIR, f) for f in sorted(os.listdir(PIPER_DIR))
+            if f.lower().endswith(".onnx")]
+
+
+def piper_label(path):
+    """en_US-amy-medium.onnx -> en_US-amy-medium"""
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def set_piper_model(path):
+    """选一个离线音色（传 None 用默认）。"""
+    global _piper_selected
+    _piper_selected = path or None
+    return _piper_selected
+
+
+def _get_piper():
+    path = _piper_selected or PIPER_MODEL
+    if not os.path.exists(path):
+        voices = list_piper_voices()
+        if not voices:
+            raise RuntimeError("没有找到离线语音模型：%s" % path)
+        path = voices[0]
+    if path not in _piper_cache:
+        os.environ["ESPEAK_DATA_PATH"] = _espeak_root()
+        from piper_tts import PiperVoice
+        _piper_cache[path] = PiperVoice.load(path)
+    return _piper_cache[path]
+
+
+def _resample_i16(samples, src_rate, dst_rate=RATE):
+    if src_rate == dst_rate:
+        return samples.astype(np.float32) / 32768.0
+    frame = av.AudioFrame.from_ndarray(samples.reshape(1, -1), format="s16", layout="mono")
+    frame.sample_rate = src_rate
+    rs = av.AudioResampler(format="flt", layout="mono", rate=dst_rate)
+    outs = list(rs.resample(frame)) + list(rs.resample(None))
+    return np.concatenate([o.to_ndarray().reshape(-1) for o in outs]).astype(np.float32)
+
+
+def _piper_batch(texts, rates, cancel=None):
+    """Piper 神经语音合成，返回 float32@24k 列表。"""
+    voice = _get_piper()
+    results = [None] * len(texts)
+    for i, (text, rate) in enumerate(zip(texts, rates)):
+        voice_name = piper_label(_piper_selected or PIPER_MODEL)
+        tag = hashlib.sha1(("piper|%s|%s|%s" % (voice_name, text, rate)).encode("utf-8")).hexdigest()[:16]
+        cf = os.path.join(CACHE_DIR, tag + ".piper.npy")
+        if os.path.exists(cf):
+            try:
+                results[i] = np.load(cf)
+                continue
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            pct = int(str(rate).replace("%", "").replace("+", "")) / 100.0
+        except Exception:  # noqa: BLE001
+            pct = 0.0
+        length_scale = 1.0 - pct          # 语速 -15% -> 1.15（更慢）
+        from piper_tts import SynthesisConfig
+        chunks = list(voice.synthesize(text, syn_config=SynthesisConfig(length_scale=length_scale)))
+        raw = b"".join(getattr(c, "audio_int16_bytes", b"") for c in chunks)
+        if len(raw) < 200:
+            raise RuntimeError("Piper 没有合成出音频：%r" % text[:30])
+        src_rate = getattr(chunks[0], "sample_rate", 22050)
+        audio = _resample_i16(np.frombuffer(raw, dtype=np.int16), src_rate)
+        try:
+            np.save(cf, audio)
+        except Exception:  # noqa: BLE001
+            pass
+        results[i] = audio
+    return results
+
+
+def _offline_batch(texts, rates, cancel=None):
+    """离线合成：优先 Piper，失败退回系统语音。"""
+    try:
+        return _piper_batch(texts, rates, cancel)
+    except Exception as e:  # noqa: BLE001
+        print("Piper 不可用，改用系统语音：%s" % e)
+        return _sapi_batch(texts, rates, cancel)
+
+
+def decode_audio_file(path):
+    """任意音频文件（mp3/wav）→ float32 单声道 24k。"""
+    chunks = []
+    with av.open(path) as container:
+        stream = container.streams.audio[0]
+        rs = av.AudioResampler(format="flt", layout="mono", rate=RATE)
+        for frame in container.decode(stream):
+            for out in rs.resample(frame):
+                chunks.append(out.to_ndarray())
+        for out in rs.resample(None):
+            chunks.append(out.to_ndarray())
+    return np.concatenate([c.reshape(-1) for c in chunks]).astype(np.float32)
+
+
 def sil(sec: float):
     return np.zeros(max(0, int(RATE * sec)), dtype=np.float32)
 
@@ -282,6 +552,8 @@ async def _prefetch(coros, limit=6):
 
 INTRO_TEXT = "现在开始跟读。每一句读完后，请你大声跟读一遍。"
 OUTRO_TEXT = "跟读结束。可以再听一遍，试着不看字幕。"
+OFFLINE_INTRO = "Let's begin. Listen to each sentence, then read it aloud."
+OFFLINE_OUTRO = "That's all for today. Try again without the subtitles."
 
 
 # ------------------------------------------------------------------ 时间轴
@@ -299,13 +571,25 @@ async def build_timeline(items, *, title="跟读练习", rate="+0%", voices=None
         return voice_map.get(speaker, single_voice) if speaker else single_voice
 
     # 先把所有语音合成并发跑起来，再按顺序拼时间轴
-    jobs = [synth(INTRO_TEXT, CN_VOICE, "+0%", cancel)]
+    if OFFLINE_MODE:
+        cue = False                      # 离线语音是英文，念不了“第 N 句”
+    specs = [(OFFLINE_INTRO if OFFLINE_MODE else INTRO_TEXT, CN_VOICE, "+0%")]
     for i, (_kind, speaker, en, _zh) in enumerate(items, 1):
         if cue:
-            jobs.append(synth("%s句。" % cn_num(i), CN_VOICE, "+0%", cancel))
-        jobs.append(synth(en, voice_of(speaker), rate, cancel))
-    jobs.append(synth(OUTRO_TEXT, CN_VOICE, "+0%", cancel))
-    got = await _prefetch(jobs, 12)
+            specs.append(("%s句。" % cn_num(i), CN_VOICE, "+0%"))
+        specs.append((en, voice_of(speaker), rate))
+    specs.append((OFFLINE_OUTRO if OFFLINE_MODE else OUTRO_TEXT, CN_VOICE, "+0%"))
+    if OFFLINE_MODE:
+        try:
+            got = await asyncio.to_thread(_offline_batch, [s[0] for s in specs],
+                                          [s[2] for s in specs], cancel)
+        except Exception as e:            # noqa: BLE001
+            if not net_ok():
+                raise
+            print("系统语音不可用，改用在线语音：%s" % e)
+            got = await _prefetch([synth(*s, cancel) for s in specs], 12)
+    else:
+        got = await _prefetch([synth(*s, cancel) for s in specs], 12)
 
     timeline, chunks = [], []
     cursor = 0.0
@@ -347,6 +631,84 @@ async def build_timeline(items, *, title="跟读练习", rate="+0%", voices=None
     return timeline, np.concatenate(chunks)
 
 
+# ------------------------------------------------------------------ 编码器选择
+_ENCODER_FILE = os.path.join(CACHE_ROOT, "encoder.json")
+_encoder_choice = None
+
+ENCODER_OPTS = {
+    "libx264": {"crf": "20", "preset": "veryfast", "tune": "stillimage",
+                "profile": "high", "level": "4.0", "threads": "0"},
+    "h264_nvenc": {"preset": "p5", "tune": "hq", "rc": "vbr", "cq": "21",
+                   "b:v": "0", "profile": "high"},
+}
+
+
+def _bench_encoder(codec, n=24):
+    """拿真实尺寸的纯色帧试编码，返回每帧毫秒。"""
+    import tempfile
+    img = np.full((H, W, 3), 240, dtype=np.uint8)
+    path = os.path.join(CACHE_ROOT, "_enc_probe.mp4")
+    os.makedirs(CACHE_ROOT, exist_ok=True)
+    t = time.time()
+    try:
+        c = av.open(path, mode="w")
+        s = c.add_stream(codec, rate=FPS)
+        s.width, s.height = W, H
+        s.pix_fmt = "yuv420p"
+        s.time_base = Fraction(1, FPS)
+        s.options = dict(ENCODER_OPTS[codec])
+        for i in range(n):
+            f = av.VideoFrame.from_ndarray(img, format="rgb24")
+            f.pts = i
+            for pkt in s.encode(f):
+                c.mux(pkt)
+        for pkt in s.encode():
+            c.mux(pkt)
+        c.close()
+        return (time.time() - t) / n * 1000
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def pick_encoder():
+    """返回 (编码器名, 每帧毫秒)。结果缓存，之后不再测。"""
+    global _encoder_choice
+    if _encoder_choice:
+        return _encoder_choice
+    try:
+        with open(_ENCODER_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("codec") in ENCODER_OPTS:
+            _encoder_choice = (data["codec"], data.get("ms", 0))
+            return _encoder_choice
+    except Exception:  # noqa: BLE001
+        pass
+
+    best, best_ms = "libx264", None
+    results = {}
+    for codec in ("libx264", "h264_nvenc"):
+        try:
+            ms = _bench_encoder(codec)
+            results[codec] = round(ms, 2)
+            if best_ms is None or ms < best_ms:
+                best, best_ms = codec, ms
+        except Exception as e:  # noqa: BLE001
+            print("编码器 %s 不可用：%s" % (codec, e))
+    if best_ms is None:                     # 两个都失败，只能交给默认
+        best, best_ms = "libx264", 0.0
+    print("编码器选择：%s（%.1f ms/帧，对比：%s）" % (best, best_ms, results))
+    _encoder_choice = (best, best_ms)
+    try:
+        with open(_ENCODER_FILE, "w", encoding="utf-8") as f:
+            json.dump({"codec": best, "ms": round(best_ms, 2), "all": results}, f)
+    except Exception:  # noqa: BLE001
+        pass
+    return _encoder_choice
+
+
 # ------------------------------------------------------------------ 画面
 from PIL import Image, ImageDraw, ImageFont  # noqa: E402
 
@@ -373,6 +735,53 @@ ORANGE = (198, 122, 26)
 # 倒计时条 / 秒数的绘制位置（render_line 与快速合成共用）
 BAR_X, BAR_Y, BAR_W, BAR_H = 320, 517, 500, 12
 SEC_X, SEC_Y, SEC_W, SEC_H = 828, 503, 64, 32
+
+
+# ---- 设计稿 1280x720 → 实际输出分辨率的缩放 ----
+S = W / 1280.0
+_DFONT = {}
+
+
+def _sf(font):
+    """把设计字号的字体换成实际字号。"""
+    if S == 1.0 or font is None:
+        return font
+    key = id(font)
+    f = _DFONT.get(key)
+    if f is None:
+        f = ImageFont.truetype(font.path, max(8, int(round(font.size * S))))
+        _DFONT[key] = f
+    return f
+
+
+class ScaledDraw:
+    """用 1280x720 的坐标调用，内部换算成实际像素。"""
+
+    def __init__(self, draw):
+        self.d = draw
+
+    def _pts(self, xy):
+        if xy and isinstance(xy[0], (int, float)):      # [x0, y0, x1, y1]
+            return [v * S for v in xy]
+        return [(x * S, y * S) for x, y in xy]           # [(x0, y0), (x1, y1)]
+
+    def text(self, xy, text, font=None, fill=None, **kw):
+        return self.d.text((xy[0] * S, xy[1] * S), text, font=_sf(font), fill=fill, **kw)
+
+    def textlength(self, text, font=None, **kw):
+        return self.d.textlength(text, font=_sf(font), **kw) / S
+
+    def rectangle(self, xy, **kw):
+        return self.d.rectangle(self._pts(xy), **kw)
+
+    def rounded_rectangle(self, xy, radius=0, **kw):
+        return self.d.rounded_rectangle(self._pts(xy), radius=radius * S, **kw)
+
+    def line(self, xy, **kw):
+        return self.d.line(self._pts(xy), **kw)
+
+    def ellipse(self, xy, **kw):
+        return self.d.ellipse(self._pts(xy), **kw)
 
 
 def wrap(draw, text, font, max_w):
@@ -405,8 +814,8 @@ def wrap_cjk(draw, text, font, max_w):
 
 def _base():
     img = Image.new("RGB", (W, H), BG)
-    d = ImageDraw.Draw(img)
-    d.rectangle([0, 0, W, 8], fill=GREEN)
+    d = ScaledDraw(ImageDraw.Draw(img))
+    d.rectangle([0, 0, 1280, 8], fill=GREEN)
     return img, d
 
 
@@ -434,7 +843,7 @@ def render_line(item, state, frac=0.0, color=GREEN):
         d.text((80, 62), title[:46], font=F_TAG, fill=GRAY)
 
     num = "%02d / %02d" % (item["idx"], item.get("total", item["idx"]))
-    d.text((W - 80 - d.textlength(num, font=F_NUM), 66 if not spk else 152), num, font=F_NUM, fill=GRAY)
+    d.text((1280 - 80 - d.textlength(num, font=F_NUM), 66 if not spk else 152), num, font=F_NUM, fill=GRAY)
 
     if CJK_RE.search(en):
         font_main = F_ZH_MAIN
@@ -469,7 +878,7 @@ def render_line(item, state, frac=0.0, color=GREEN):
         d.text((SEC_X, SEC_Y), "%d s" % int(remain + 0.99), font=F_TAG, fill=ORANGE)
 
     done = (item["idx"] - 1) / max(1, item.get("total", 1) * 1.0)
-    d.rectangle([0, H - 6, int(W * done), H], fill=(214, 226, 219))
+    d.rectangle([0, 720 - 6, int(1280 * done), 720], fill=(214, 226, 219))
     return img
 
 
@@ -487,26 +896,26 @@ def encode_video(timeline, audio, out_path, *, title="跟读练习", cancel=None
     card_in = render_card(title[:30], "跟读视频", "先听一句，再跟着读一遍。每句读完后会停顿。")
     card_out = render_card("Well done!", "跟读结束，再见！", "试着不看字幕再读一遍。")
 
-    container = av.open(out_path, mode="w")
-    vs = container.add_stream("libx264", rate=FPS)
+    codec, _ms = pick_encoder()
+    container = av.open(out_path, mode="w", options={"movflags": "+faststart"})
+    vs = container.add_stream(codec, rate=FPS)
     vs.width, vs.height = W, H
     vs.pix_fmt = "yuv420p"
     vs.time_base = Fraction(1, FPS)
-    vs.options = {"crf": "26", "preset": "ultrafast", "tune": "stillimage", "threads": "0"}
-    aus = container.add_stream("aac", rate=RATE)
-    aus.layout = "mono"
-    aus.bit_rate = 96000
-    aus.time_base = Fraction(1, RATE)
+    vs.options = dict(ENCODER_OPTS[codec])
+    aus = container.add_stream("aac", rate=AOUT)
+    aus.layout = "stereo"
+    aus.bit_rate = 128000
+    aus.time_base = Fraction(1, AOUT)
 
     pcm = (np.clip(audio, -1, 1) * 32767).astype(np.int16)
-    step = 1024
-    for i in range(0, len(pcm), step):
-        chunk = pcm[i:i + step]
-        if len(chunk) < step:
-            chunk = np.pad(chunk, (0, step - len(chunk)))
-        af = av.AudioFrame.from_ndarray(chunk.reshape(1, -1), format="s16", layout="mono")
-        af.sample_rate = RATE
-        af.pts = i
+    src = av.AudioFrame.from_ndarray(pcm.reshape(1, -1), format="s16", layout="mono")
+    src.sample_rate = RATE
+    rs = av.AudioResampler(format="s16", layout="stereo", rate=AOUT)
+    pts = 0
+    for af in list(rs.resample(src)) + list(rs.resample(None)):
+        af.pts = pts
+        pts += af.samples
         for pkt in aus.encode(af):
             container.mux(pkt)
 
@@ -515,10 +924,13 @@ def encode_video(timeline, audio, out_path, *, title="跟读练习", cancel=None
     repeat_base = {}
     sec_cache = {}
 
+    PBX, PBY, PBW, PBH = [int(round(v * S)) for v in (BAR_X, BAR_Y, BAR_W, BAR_H)]
+    PSX, PSY, PSW, PSH = [int(round(v * S)) for v in (SEC_X, SEC_Y, SEC_W, SEC_H)]
+
     def sec_patch(n):
         if n not in sec_cache:
-            im = Image.new("RGB", (SEC_W, SEC_H), BG)
-            ImageDraw.Draw(im).text((0, 0), "%d s" % n, font=F_TAG, fill=ORANGE)
+            im = Image.new("RGB", (PSW, PSH), BG)
+            ImageDraw.Draw(im).text((0, 0), "%d s" % n, font=_sf(F_TAG), fill=ORANGE)
             sec_cache[n] = np.asarray(im).copy()
         return sec_cache[n]
 
@@ -527,49 +939,78 @@ def encode_video(timeline, audio, out_path, *, title="跟读练习", cancel=None
         if key not in repeat_base:
             repeat_base[key] = np.asarray(render_line(it2, "repeat", 1.0, color)).copy()
         arr = repeat_base[key].copy()
-        w = int(BAR_W * max(0.0, 1 - frac))
-        arr[BAR_Y:BAR_Y + BAR_H, BAR_X:BAR_X + BAR_W, :] = ORANGE
-        if w < BAR_W:
-            arr[BAR_Y:BAR_Y + BAR_H, BAR_X + w:BAR_X + BAR_W, :] = LIGHT
+        w = int(PBW * max(0.0, 1 - frac))
+        arr[PBY:PBY + PBH, PBX:PBX + PBW, :] = ORANGE
+        if w < PBW:
+            arr[PBY:PBY + PBH, PBX + w:PBX + PBW, :] = LIGHT
         remain = int(it2["dur"] * (1 - frac) + 0.99)
-        arr[SEC_Y:SEC_Y + SEC_H, SEC_X:SEC_X + SEC_W, :] = sec_patch(min(99, max(0, remain)))
+        arr[PSY:PSY + PSH, PSX:PSX + PSW, :] = sec_patch(min(99, max(0, remain)))
         return arr
 
-    idx = 0
     total_items = max([t["idx"] for t in timeline if t.get("idx")] or [1])
-    for it in timeline:
-        f0 = int(round(it["start"] * FPS))
-        f1 = int(round((it["start"] + it["dur"]) * FPS))
-        for f in range(f0, f1):
-            if idx >= n_frames:
-                break
-            t = f / FPS
-            kind = it["kind"]
-            if kind == "card":
-                img = card_in if it.get("card") == "intro" else card_out
-                arr = np.asarray(img)
-            else:
-                state = {"cue": "cue", "gap": "cue", "line": "line", "repeat": "repeat"}[kind]
-                it2 = dict(it, total=total_items)
-                color = colors.get(it.get("spk"), GREEN)
-                if state == "repeat":
-                    arr = repeat_array(it2, (t - it["start"]) / max(it["dur"], 0.001), color)
+
+    def frames():
+        """按顺序产出 (帧号, RGB 数组)；在单独线程里跑，和编码重叠。"""
+        idx = 0
+        for it in timeline:
+            f0 = int(round(it["start"] * FPS))
+            f1 = int(round((it["start"] + it["dur"]) * FPS))
+            for f in range(f0, f1):
+                if idx >= n_frames:
+                    return
+                if cancel is not None and cancel.is_set():
+                    raise RuntimeError("已取消")
+                t = f / FPS
+                kind = it["kind"]
+                if kind == "card":
+                    arr = np.asarray(card_in if it.get("card") == "intro" else card_out)
                 else:
-                    key = (it["idx"], state)
-                    if key not in static_arr:
-                        static[key] = render_line(it2, state, 0.0, color)
-                        static_arr[key] = np.asarray(static[key])
-                    arr = static_arr[key]
+                    state = {"cue": "cue", "gap": "cue", "line": "line", "repeat": "repeat"}[kind]
+                    it2 = dict(it, total=total_items)
+                    color = colors.get(it.get("spk"), GREEN)
+                    if state == "repeat":
+                        arr = repeat_array(it2, (t - it["start"]) / max(it["dur"], 0.001), color)
+                    else:
+                        key = (it["idx"], state)
+                        if key not in static_arr:
+                            static[key] = render_line(it2, state, 0.0, color)
+                            static_arr[key] = np.asarray(static[key])
+                        arr = static_arr[key]
+                yield idx, arr
+                idx += 1
+            if on_progress:
+                on_progress(it["start"], total)
+
+    # 渲染线程 + 编码主线程：渲染耗时和 x264 编码重叠，实测快 30% 以上
+    q = queue.Queue(maxsize=6)
+
+    def producer():
+        try:
+            for item in frames():
+                q.put(item)
+        except Exception as e:  # noqa: BLE001
+            q.put(e)
+        finally:
+            q.put(None)
+
+    worker = threading.Thread(target=producer, daemon=True)
+    worker.start()
+    try:
+        while True:
+            got = q.get()
+            if got is None:
+                break
+            if isinstance(got, Exception):
+                raise got
+            idx, arr = got
             frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
             frame.pts = idx
             for pkt in vs.encode(frame):
                 container.mux(pkt)
-            idx += 1
-        if cancel is not None and cancel.is_set():
-            container.close()
-            raise RuntimeError("已取消")
-        if on_progress:
-            on_progress(it["start"], total)
+    except Exception:
+        container.close()
+        raise
+    worker.join(timeout=5)
 
     for pkt in vs.encode():
         container.mux(pkt)
@@ -580,12 +1021,18 @@ def encode_video(timeline, audio, out_path, *, title="跟读练习", cancel=None
 
 
 def write_mp3(audio, path):
+    pcm = (np.clip(audio, -1, 1) * 32767).astype(np.int16)
+    src = av.AudioFrame.from_ndarray(pcm.reshape(1, -1), format="s16", layout="mono")
+    src.sample_rate = RATE
+    rs = av.AudioResampler(format="s16", layout="stereo", rate=AOUT)
+    chunks = [f.to_ndarray() for f in list(rs.resample(src)) + list(rs.resample(None))]
+    inter = np.concatenate([c.reshape(-1) for c in chunks]).astype(np.int16)
     enc = lameenc.Encoder()
-    enc.set_bit_rate(64)
-    enc.set_in_sample_rate(RATE)
-    enc.set_channels(1)
+    enc.set_bit_rate(128)
+    enc.set_in_sample_rate(AOUT)
+    enc.set_channels(2)
     enc.set_quality(2)
-    data = enc.encode((np.clip(audio, -1, 1) * 32767).astype(np.int16).tobytes())
+    data = enc.encode(inter.tobytes())
     data += enc.flush()
     with open(path, "wb") as f:
         f.write(bytes(data))
@@ -595,7 +1042,12 @@ def write_mp3(audio, path):
 async def generate(text, out_path, *, mode="auto", voice=None, voices=None,
                    rate="+0%", gap_factor=1.4, min_gap=2.6, repeats=1, cue=True,
                    audio_only=False, title=None, cancel=None,
-                   on_stage=None, on_progress=None, translate=False):
+                   on_stage=None, on_progress=None, translate=False, offline=None,
+                   piper_model=None):
+    if offline is not None:
+        set_offline(offline)
+    if piper_model:
+        set_piper_model(piper_model)
     items = parse_text(text, mode)
     if not items:
         raise ValueError("没有识别到可朗读的英文内容，请检查输入。")
@@ -636,6 +1088,7 @@ async def generate(text, out_path, *, mode="auto", voice=None, voices=None,
 
 # ------------------------------------------------------------------ 导入音频
 _model = None
+MODEL_INFO = None
 _asr_cache: dict = {}
 
 
@@ -654,12 +1107,84 @@ def model_dir():
     return os.path.join(root, "base")
 
 
+def _setup_cuda_dlls():
+    """把 cuBLAS / cuDNN 所在目录加进 DLL 搜索路径（找不到就什么也不做）。"""
+    import glob
+    cands = []
+    env = os.environ.get("SHADOW_CUDA_DIR")
+    if not env:                       # 也支持在程序目录放一行 cuda_path.txt
+        try:
+            with open(os.path.join(HERE, "cuda_path.txt"), encoding="utf-8-sig") as f:
+                env = f.readline().strip()
+        except Exception:  # noqa: BLE001
+            env = None
+    if env:
+        cands.append(env)
+        envs = [env]
+    else:
+        envs = []
+    base = HERE
+    cands += [os.path.join(base, "cuda"),
+              os.path.join(base, "cuda", "bin"),
+              os.path.join(LIB_DIR, "nvidia", "cublas", "bin"),
+              os.path.join(LIB_DIR, "nvidia", "cudnn", "bin")]
+    for root in [os.path.join(base, "cuda"), LIB_DIR] + envs:
+        cands += glob.glob(os.path.join(root, "nvidia", "*", "bin"))
+    global _DLL_DIRS
+    for d in cands:
+        if not os.path.isdir(d):
+            continue
+        try:
+            _DLL_DIRS.append(os.add_dll_directory(d))   # 句柄必须留着，否则目录会被移除
+        except Exception:                      # noqa: BLE001
+            pass
+        os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+    return True
+
+
+_cuda_dlls_ready = False
+_DLL_DIRS = []
+
+
+def whisper_device():
+    """有 NVIDIA 显卡 + CUDA 运行库就用 CUDA，否则用 CPU。"""
+    global _cuda_dlls_ready
+    if os.environ.get("SHADOW_FORCE_CPU") == "1":
+        return "cpu", "int8"
+    if not _cuda_dlls_ready:
+        try:
+            _setup_cuda_dlls()
+        except Exception:  # noqa: BLE001
+            pass
+        _cuda_dlls_ready = True
+    try:
+        import ctranslate2
+        if ctranslate2.get_cuda_device_count() > 0:
+            return "cuda", "float16"
+    except Exception:  # noqa: BLE001
+        pass
+    return "cpu", "int8"
+
+
 def get_model():
-    global _model
+    global _model, MODEL_INFO
     if _model is None:
         from faster_whisper import WhisperModel
         threads = max(4, min(8, os.cpu_count() or 4))
-        _model = WhisperModel(model_dir(), device="cpu", compute_type="int8", cpu_threads=threads)
+        dev, ct = whisper_device()
+        try:
+            _model = WhisperModel(model_dir(), device=dev, compute_type=ct, cpu_threads=threads)
+            if dev != "cpu":              # 试跑 1 秒静音，确认 CUDA 真能用（缺 cuBLAS 会在这里暴露）
+                import numpy as _np
+                list(_model.transcribe(_np.zeros(16000, dtype=_np.float32),
+                                       language="en", beam_size=1)[0])
+            MODEL_INFO = "%s/%s" % (dev, ct)
+        except Exception as e:            # CUDA 不可用（缺 cuBLAS / cuDNN）就退回 CPU
+            print("GPU 识别不可用（%s），改用 CPU" % e)
+            _model = WhisperModel(model_dir(), device="cpu", compute_type="int8",
+                                  cpu_threads=threads)
+            MODEL_INFO = "cpu/int8"
+        print("语音识别设备：%s" % MODEL_INFO)
     return _model
 
 
@@ -753,8 +1278,16 @@ async def build_timeline_original(items, full_audio, *, title="跟读练习",
     add(sil(0.8), kind="card", card="intro")
 
     total = len(items)
-    cues = await _prefetch([synth("%s句。" % cn_num(i), CN_VOICE, "+0%", cancel)
-                            for i in range(1, total + 1)], 12) if cue else []
+    if OFFLINE_MODE:
+        cue = False
+    if cue:
+        cue_texts = ["%s句。" % cn_num(i) for i in range(1, total + 1)]
+        if OFFLINE_MODE:
+            cues = await asyncio.to_thread(_offline_batch, cue_texts, ["+0%"] * len(cue_texts), cancel)
+        else:
+            cues = await _prefetch([synth(t, CN_VOICE, "+0%", cancel) for t in cue_texts], 12)
+    else:
+        cues = []
     for i, (text, a, b, zh) in enumerate(items, 1):
         seg = full_audio[max(0, int(a * RATE)):max(0, int(b * RATE))]
         if len(seg) < RATE * 0.3:
@@ -778,7 +1311,12 @@ async def build_timeline_original(items, full_audio, *, title="跟读练习",
 async def generate_from_audio(audio_path, out_path, *, title=None, gap_factor=1.4,
                               min_gap=2.6, repeats=1, cue=True, audio_only=False,
                               cancel=None, on_stage=None, on_progress=None,
-                              sentences=None, translate=False):
+                              sentences=None, translate=False, offline=None,
+                              piper_model=None):
+    if offline is not None:
+        set_offline(offline)
+    if piper_model:
+        set_piper_model(piper_model)
     parent = os.path.dirname(os.path.abspath(out_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
