@@ -58,60 +58,81 @@ class App:
         self.last_out = None
         self.audio_path = None
         self.sentences = None
+        self._dark = False
 
         root.title("英语跟读视频生成器")
-        root.geometry("940x780")
-        root.minsize(880, 700)
-        root.configure(bg="#f7f7f4")
+        root.geometry("1060x830")
+        root.minsize(980, 740)
+
+        # Windows 11 风格主题（装了 sv-ttk 就用，没有也不影响）
+        try:
+            import sv_ttk
+            sv_ttk.set_theme("light")
+            self._sv = sv_ttk
+        except Exception:  # noqa: BLE001
+            self._sv = None
 
         style = ttk.Style()
+        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 17, "bold"))
+        style.configure("Sub.TLabel", font=("Microsoft YaHei UI", 9))
+        style.configure("Hint.TLabel", font=("Microsoft YaHei UI", 9))
+        style.configure("Section.TLabel", font=("Microsoft YaHei UI", 10, "bold"))
+        style.configure("Card.TLabelframe", padding=10)
         try:
-            style.theme_use("vista")
-        except tk.TclError:
+            style.configure("Card.TLabelframe.Label", font=("Microsoft YaHei UI", 10, "bold"))
+        except Exception:  # noqa: BLE001
             pass
-        style.configure("TLabel", background="#f7f7f4", font=("Microsoft YaHei UI", 10))
-        style.configure("TFrame", background="#f7f7f4")
-        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 16, "bold"), foreground="#1f6b4f")
-        style.configure("Hint.TLabel", foreground="#6e6e6e", font=("Microsoft YaHei UI", 9))
-        style.configure("TButton", font=("Microsoft YaHei UI", 10))
-        style.configure("Go.TButton", font=("Microsoft YaHei UI", 11, "bold"))
 
-        head = ttk.Frame(root, padding=(18, 14, 18, 4))
-        head.pack(fill="x")
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(1, weight=1)
+
+        # ---------------- 顶部标题 ----------------
+        head = ttk.Frame(root, padding=(22, 16, 22, 6))
+        head.grid(row=0, column=0, sticky="ew")
         ttk.Label(head, text="英语跟读视频生成器", style="Title.TLabel").pack(side="left")
-        ttk.Label(head, text="粘贴英文 → 自动配音 + 停顿 + 字幕", style="Hint.TLabel").pack(side="left", padx=14)
+        ttk.Label(head, text="   课文 → 一句一停的跟读视频", style="Sub.TLabel").pack(side="left")
+        self.theme_btn = ttk.Button(head, text="🌙 深色", width=8, command=self.toggle_theme)
+        self.theme_btn.pack(side="right")
 
-        body = ttk.Frame(root, padding=(18, 6, 18, 6))
-        body.pack(fill="both", expand=True)
+        # ---------------- 主体：左输入 / 右设置 ----------------
+        body = ttk.Frame(root, padding=(22, 2, 22, 0))
+        body.grid(row=1, column=0, sticky="nsew")
+        body.columnconfigure(0, weight=1)
+        body.columnconfigure(1, weight=0, minsize=340)
+        body.rowconfigure(0, weight=1)
 
-        self.text = tk.Text(body, height=11, wrap="word", font=("Consolas", 11), undo=True,
-                            relief="solid", bd=1, bg="white")
-        self.text.pack(fill="both", expand=True)
+        left = ttk.LabelFrame(body, text=" ① 输入内容 ", padding=(12, 8, 12, 10), style="Card.TLabelframe")
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(1, weight=1)
+
+        bar = ttk.Frame(left)
+        bar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        ttk.Button(bar, text="打开 txt", command=self.load_file).pack(side="left")
+        ttk.Button(bar, text="导入音频 / 视频", command=self.import_audio).pack(side="left", padx=6)
+        ttk.Button(bar, text="清空", command=self.clear_text).pack(side="left")
+        ttk.Label(bar, text="标题").pack(side="left", padx=(18, 6))
+        self.title_var = tk.StringVar(value="跟读练习")
+        ttk.Entry(bar, textvariable=self.title_var, width=18).pack(side="left")
+
+        self.text = tk.Text(left, height=15, wrap="word", font=("Microsoft YaHei UI", 11),
+                            undo=True, relief="flat", bd=0, highlightthickness=1)
+        self.text.grid(row=1, column=0, sticky="nsew")
         self.text.insert("1.0", PLACEHOLDER)
         self.text.tag_configure("ph", foreground="#9a9a9a")
         self.text.tag_add("ph", "1.0", "end")
         self.text.bind("<FocusIn>", self._clear_placeholder)
 
-        bar = ttk.Frame(body)
-        bar.pack(fill="x", pady=(6, 0))
-        ttk.Button(bar, text="打开 txt 文件", command=self.load_file).pack(side="left")
-        ttk.Button(bar, text="导入音频/视频", command=self.import_audio).pack(side="left", padx=6)
-        ttk.Button(bar, text="清空", command=self.clear_text).pack(side="left")
-        ttk.Label(bar, text="标题", style="TLabel").pack(side="left", padx=(16, 4))
-        self.title_var = tk.StringVar(value="跟读练习")
-        ttk.Entry(bar, textvariable=self.title_var, width=22).pack(side="left")
+        self.audio_label = ttk.Label(left, text="没有导入音频", style="Hint.TLabel")
+        self.audio_label.grid(row=2, column=0, sticky="w", pady=(8, 0))
 
-        bar2 = ttk.Frame(body)
-        bar2.pack(fill="x", pady=(4, 0))
-        self.audio_label = ttk.Label(bar2, text="没有导入音频", style="Hint.TLabel")
-        self.audio_label.pack(side="left")
-        self.use_orig = tk.BooleanVar(value=False)
-        self.orig_chk = ttk.Checkbutton(bar2, text="用原声（保留真人发音，切句加停顿）",
-                                        variable=self.use_orig, state="disabled")
-        self.orig_chk.pack(side="left", padx=12)
+        # 右侧设置
+        right = ttk.Frame(body)
+        right.grid(row=0, column=1, sticky="nsew")
 
-        opts = ttk.LabelFrame(root, text=" 参数 ", padding=(14, 8, 14, 10))
-        opts.pack(fill="x", padx=18, pady=(8, 4))
+        sec1 = ttk.LabelFrame(right, text=" ② 语音与节奏 ", padding=(14, 8, 14, 12), style="Card.TLabelframe")
+        sec1.pack(fill="x")
+        sec1.columnconfigure(1, weight=1)
 
         self.mode_var = tk.StringVar(value="自动识别")
         self.voice_var = tk.StringVar(value=VOICES[0][1])
@@ -121,73 +142,109 @@ class App:
         self.cue_var = tk.BooleanVar(value=True)
         self.audio_var = tk.BooleanVar(value=False)
 
-        row1 = ttk.Frame(opts)
-        row1.pack(fill="x", pady=2)
-        ttk.Label(row1, text="内容").pack(side="left")
-        ttk.Combobox(row1, textvariable=self.mode_var, values=list(MODE_LABEL),
-                     state="readonly", width=12).pack(side="left", padx=(4, 16))
-        ttk.Label(row1, text="音色").pack(side="left")
-        ttk.Combobox(row1, textvariable=self.voice_var, values=[v for _, v in VOICES],
-                     state="readonly", width=26).pack(side="left", padx=(4, 16))
-        ttk.Label(row1, text="语速").pack(side="left")
-        ttk.Combobox(row1, textvariable=self.rate_var, values=list(RATE_LABEL),
-                     state="readonly", width=10).pack(side="left", padx=4)
+        rows = [
+            ("内容", ttk.Combobox(sec1, textvariable=self.mode_var, values=list(MODE_LABEL),
+                                  state="readonly", width=16)),
+            ("音色", ttk.Combobox(sec1, textvariable=self.voice_var, values=[v for _, v in VOICES],
+                                  state="readonly", width=24)),
+            ("语速", ttk.Combobox(sec1, textvariable=self.rate_var, values=list(RATE_LABEL),
+                                  state="readonly", width=16)),
+            ("跟读停顿", ttk.Combobox(sec1, textvariable=self.gap_var, values=list(GAP_LABEL),
+                                       state="readonly", width=16)),
+            ("每句播放", ttk.Combobox(sec1, textvariable=self.repeat_var, values=["1 次", "2 次"],
+                                       state="readonly", width=16)),
+        ]
+        for i, (label, widget) in enumerate(rows):
+            ttk.Label(sec1, text=label).grid(row=i, column=0, sticky="w", pady=4)
+            widget.grid(row=i, column=1, sticky="ew", padx=(10, 0), pady=4)
 
-        row2 = ttk.Frame(opts)
-        row2.pack(fill="x", pady=(8, 2))
-        ttk.Label(row2, text="跟读停顿").pack(side="left")
-        ttk.Combobox(row2, textvariable=self.gap_var, values=list(GAP_LABEL),
-                     state="readonly", width=14).pack(side="left", padx=(4, 12))
-        ttk.Label(row2, text="每句").pack(side="left")
-        ttk.Combobox(row2, textvariable=self.repeat_var, values=["1 次", "2 次"],
-                     state="readonly", width=5).pack(side="left", padx=(4, 12))
-        ttk.Checkbutton(row2, text="报序号", variable=self.cue_var).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(sec1, text="先报序号（第 1 句）", variable=self.cue_var).grid(
+            row=len(rows), column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+        sec2 = ttk.LabelFrame(right, text=" ③ 输出 ", padding=(14, 8, 14, 12), style="Card.TLabelframe")
+        sec2.pack(fill="x", pady=(12, 0))
+        sec2.columnconfigure(1, weight=1)
+
         self.translate_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(row2, text="自动翻中文", variable=self.translate_var).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(sec2, text="自动翻译成中文", variable=self.translate_var).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
 
-        row3 = ttk.Frame(opts)
-        row3.pack(fill="x", pady=(8, 2))
         self.offline_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(row3, text="离线模式（不联网）", variable=self.offline_var,
-                        command=self._on_offline).pack(side="left")
-        ttk.Label(row3, text="离线音色").pack(side="left", padx=(12, 4))
+        ttk.Checkbutton(sec2, text="离线模式（不联网）", variable=self.offline_var,
+                        command=self._on_offline).grid(row=1, column=0, columnspan=2, sticky="w")
+
+        ttk.Label(sec2, text="离线音色").grid(row=2, column=0, sticky="w", pady=(8, 2))
         self._piper_paths = core.list_piper_voices()
         self.offline_voice_var = tk.StringVar(
             value=(core.piper_label(self._piper_paths[0]) if self._piper_paths else "未安装"))
         self.voice_combo2 = ttk.Combobox(
-            row3, textvariable=self.offline_voice_var,
+            sec2, textvariable=self.offline_voice_var,
             values=[core.piper_label(p) for p in self._piper_paths],
-            state="disabled", width=26)
-        self.voice_combo2.pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(row3, text="只出音频", variable=self.audio_var).pack(side="left")
+            state="disabled", width=22)
+        self.voice_combo2.grid(row=2, column=1, sticky="ew", padx=(10, 0), pady=(8, 2))
 
-        foot = ttk.Frame(root, padding=(18, 4, 18, 10))
-        foot.pack(fill="x")
-        self.go_btn = ttk.Button(foot, text="开始生成", style="Go.TButton", command=self.start)
-        self.go_btn.pack(side="left", ipadx=18, ipady=6)
-        self.stop_btn = ttk.Button(foot, text="停止", command=self.stop, state="disabled")
-        self.stop_btn.pack(side="left", padx=8)
-        self.open_btn = ttk.Button(foot, text="打开输出文件夹", command=self.open_output)
-        self.open_btn.pack(side="left", padx=8)
-        self.cache_btn = ttk.Button(foot, text="清理缓存", command=self.clear_cache)
-        self.cache_btn.pack(side="left", padx=8)
-        ttk.Button(foot, text="退出", command=root.destroy).pack(side="right")
+        ttk.Checkbutton(sec2, text="只生成音频（mp3）", variable=self.audio_var).grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
 
-        self.pb = ttk.Progressbar(root, mode="determinate", maximum=100)
-        self.pb.pack(fill="x", padx=18, pady=(0, 4))
-        self.status = ttk.Label(root, text="就绪。把课文或单词表粘到上面，点“开始生成”。（语音合成需要联网）",
+        sec3 = ttk.LabelFrame(right, text=" 小提示 ", padding=(14, 8, 14, 10), style="Card.TLabelframe")
+        sec3.pack(fill="x", pady=(12, 0))
+        ttk.Label(sec3, text="· 对话写成「Amy: ...」，会自动分角色换音色\n"
+                             "· 单词表一行一个，英文后面可写中文\n"
+                             "· 导入录音后可用原声切句，真人发音",
+                  style="Hint.TLabel", justify="left").pack(anchor="w")
+
+        # ---------------- 底部操作 ----------------
+        foot = ttk.Frame(root, padding=(22, 10, 22, 12))
+        foot.grid(row=2, column=0, sticky="ew")
+        self.pb = ttk.Progressbar(foot, mode="determinate", maximum=100)
+        self.pb.pack(fill="x", pady=(0, 10))
+
+        row = ttk.Frame(foot)
+        row.pack(fill="x")
+        self.go_btn = ttk.Button(row, text="开始生成", style="Accent.TButton", command=self.start)
+        self.go_btn.pack(side="left", ipadx=26, ipady=6)
+        self.stop_btn = ttk.Button(row, text="停止", command=self.stop, state="disabled")
+        self.stop_btn.pack(side="left", padx=(10, 0), ipady=4)
+        self.open_btn = ttk.Button(row, text="打开输出文件夹", command=self.open_output)
+        self.open_btn.pack(side="left", padx=(10, 0))
+        self.cache_btn = ttk.Button(row, text="清理缓存", command=self.clear_cache)
+        self.cache_btn.pack(side="left", padx=(10, 0))
+        ttk.Button(row, text="退出", command=root.destroy).pack(side="right")
+
+        self.status = ttk.Label(foot, text="就绪。把课文或单词表粘到左边，点「开始生成」。（语音合成需要联网）",
                                 style="Hint.TLabel")
-        self.status.pack(fill="x", padx=18, pady=(0, 10))
+        self.status.pack(fill="x", pady=(10, 0))
+
+        self._apply_text_colors()
 
         # 启动时探测一次网络：连不上就自动进离线模式
         try:
             if not core.net_ok(timeout=1.5):
                 self.offline_var.set(True)
                 self._on_offline()
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
 
         root.after(200, self._poll)
+
+    # ---------------------------------------------------------------- 主题
+    def toggle_theme(self):
+        self._dark = not self._dark
+        if self._sv is not None:
+            try:
+                self._sv.set_theme("dark" if self._dark else "light")
+            except Exception:  # noqa: BLE001
+                pass
+        self.theme_btn.configure(text="☀ 浅色" if self._dark else "🌙 深色")
+        self._apply_text_colors()
+
+    def _apply_text_colors(self):
+        if self._dark:
+            self.text.configure(bg="#1e1e1e", fg="#e8e8e8", insertbackground="#e8e8e8",
+                                highlightbackground="#3a3a3a", highlightcolor="#4f9d7a")
+        else:
+            self.text.configure(bg="#ffffff", fg="#1a1a1a", insertbackground="#1a1a1a",
+                                highlightbackground="#dcdfe3", highlightcolor="#1f6b4f")
 
     def _on_offline(self):
         off = bool(self.offline_var.get())
